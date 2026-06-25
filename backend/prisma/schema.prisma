@@ -1,0 +1,435 @@
+// ShopBridge — Prisma Schema
+// Postgres 15+. Run `npx prisma migrate dev` from /backend.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// AUTH & TEAM
+// ──────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  OWNER
+  ADMIN
+  MEMBER
+  READ_ONLY
+}
+
+enum AuthProvider {
+  PASSWORD
+  GOOGLE
+}
+
+model User {
+  id              String        @id @default(cuid())
+  email           String        @unique
+  passwordHash    String? // null when provider != PASSWORD
+  provider        AuthProvider  @default(PASSWORD)
+  googleId        String?       @unique
+  firstName       String?
+  lastName        String?
+  emailVerifiedAt DateTime?
+  isActive        Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  memberships     MerchantMember[]
+  refreshTokens   RefreshToken[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash   String   @unique // store hash, never the raw token
+  userAgent   String?
+  ipAddress   String?
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// MERCHANT / SUBSCRIPTION / TEAM
+// ──────────────────────────────────────────────────────────────────────────
+
+enum SubscriptionPlan {
+  STARTER
+  GROWTH
+  PRO
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  PAUSED
+}
+
+model Merchant {
+  id               String    @id @default(cuid())
+  name             String
+  billingEmail     String
+  stripeCustomerId String?   @unique
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  members          MerchantMember[]
+  stores           Store[]
+  subscription     Subscription?
+  auditLogs        AuditLog[]
+
+  @@map("merchants")
+}
+
+model MerchantMember {
+  id         String    @id @default(cuid())
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role       UserRole  @default(MEMBER)
+  invitedAt  DateTime  @default(now())
+  joinedAt   DateTime?
+
+  @@unique([merchantId, userId])
+  @@index([userId])
+  @@map("merchant_members")
+}
+
+model Subscription {
+  id                   String             @id @default(cuid())
+  merchantId           String             @unique
+  merchant             Merchant           @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  plan                 SubscriptionPlan   @default(STARTER)
+  status               SubscriptionStatus @default(TRIALING)
+  stripeSubscriptionId String?            @unique
+  stripePriceId        String?
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  trialEndsAt          DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  ordersIncludedPerMo  Int                @default(50) // plan entitlement, enforced in CheckoutModule
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@map("subscriptions")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// STORE (logical pairing of one Woo store + one Shopify store)
+// ──────────────────────────────────────────────────────────────────────────
+
+enum StoreStatus {
+  PENDING_SETUP
+  ACTIVE
+  PAUSED
+  DISCONNECTED
+}
+
+model Store {
+  id           String      @id @default(cuid())
+  merchantId   String
+  merchant     Merchant    @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  name         String
+  status       StoreStatus @default(PENDING_SETUP)
+  apiKeyHash   String      @unique // hash of the key the WP plugin authenticates with
+  apiKeyPrefix String      // first 8 chars, shown in dashboard for identification (e.g. "sk_live_a1b2")
+  secretHash   String      // HMAC secret shared with the plugin for request signing
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  wooStore      WooStore?
+  shopifyStore  ShopifyStore?
+  products      Product[]
+  mappings      ProductMapping[]
+  orders        Order[]
+  inventoryLogs InventoryLog[]
+  webhookEvents WebhookEvent[]
+  auditLogs     AuditLog[]
+
+  @@index([merchantId])
+  @@map("stores")
+}
+
+model WooStore {
+  id                String    @id @default(cuid())
+  storeId           String    @unique
+  store             Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  siteUrl           String    @unique
+  consumerKeyEnc    String    // encrypted at rest (AES-256-GCM, see SecurityModule)
+  consumerSecretEnc String
+  wooVersion        String?
+  wpVersion         String?
+  pluginVersion     String?
+  syncProducts      Boolean   @default(true)
+  syncInventory     Boolean   @default(true)
+  syncOrders        Boolean   @default(true)
+  lastSyncedAt      DateTime?
+  lastHeartbeatAt   DateTime? // plugin pings this on cron so dashboard can show "connected" vs "stale"
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@map("woo_stores")
+}
+
+model ShopifyStore {
+  id                 String    @id @default(cuid())
+  storeId            String    @unique
+  store              Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  shopDomain         String    @unique // {shop}.myshopify.com
+  accessTokenEnc     String    // Admin API access token, encrypted at rest
+  storefrontTokenEnc String?   // Storefront API token, encrypted at rest
+  webhookSecret      String    // used to verify X-Shopify-Hmac-Sha256
+  scopes             String[]  // granted OAuth scopes
+  apiVersion         String    @default("2025-01")
+  installedAt        DateTime  @default(now())
+  uninstalledAt      DateTime?
+
+  @@map("shopify_stores")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// PRODUCTS & MAPPING
+// ──────────────────────────────────────────────────────────────────────────
+
+model Product {
+  id            String   @id @default(cuid())
+  storeId       String
+  store         Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  wooProductId  Int
+  sku           String?
+  name          String
+  description   String?
+  priceCents    Int?
+  currency      String   @default("USD")
+  stockQuantity Int?
+  imageUrl      String?
+  status        String   @default("publish") // mirrors Woo post_status
+  raw           Json?    // last-seen full Woo payload, for debugging/diff
+  syncedAt      DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  variants      ProductVariant[]
+  mappings      ProductMapping[]
+
+  @@unique([storeId, wooProductId])
+  @@index([storeId, sku])
+  @@map("products")
+}
+
+model ProductVariant {
+  id             String   @id @default(cuid())
+  productId      String
+  product        Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  wooVariationId Int?     // null if the parent product has no variations
+  sku            String?
+  attributes     Json?    // e.g. { "Size": "M", "Color": "Blue" }
+  priceCents     Int?
+  stockQuantity  Int?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  mappings       ProductMapping[]
+
+  @@index([productId, sku])
+  @@map("product_variants")
+}
+
+enum MappingMethod {
+  AUTO_SKU
+  MANUAL
+  UNMAPPED
+}
+
+enum MappingStatus {
+  MAPPED
+  CONFLICT // e.g. SKU matched more than one Shopify variant
+  UNMAPPED
+}
+
+model ProductMapping {
+  id                String          @id @default(cuid())
+  storeId           String
+  store             Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId         String
+  product           Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId         String?
+  variant           ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  shopifyProductId  String          // Shopify GID, e.g. gid://shopify/Product/123
+  shopifyVariantId  String          // Shopify GID, e.g. gid://shopify/ProductVariant/456
+  method            MappingMethod   @default(AUTO_SKU)
+  status            MappingStatus   @default(MAPPED)
+  confirmedByUserId String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@unique([storeId, productId, variantId])
+  @@index([storeId, shopifyVariantId])
+  @@map("product_mappings")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// ORDERS
+// ──────────────────────────────────────────────────────────────────────────
+
+enum OrderStatus {
+  AWAITING_PAYMENT
+  PENDING
+  PROCESSING
+  COMPLETED
+  CANCELLED
+  REFUNDED
+  PARTIALLY_REFUNDED
+  FAILED
+}
+
+model Order {
+  id                String      @id @default(cuid())
+  storeId           String
+  store             Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  wooOrderId        Int
+  wooOrderNumber    String?
+  shopifyOrderId    String?     // populated once orders/create webhook lands
+  shopifyCheckoutId String?     // cart/checkout token from checkout creation — join key for webhooks
+  shopifyOrderName  String?     // e.g. "#1001"
+  status            OrderStatus @default(AWAITING_PAYMENT)
+  currency          String      @default("USD")
+  subtotalCents     Int
+  shippingCents     Int         @default(0)
+  taxCents          Int         @default(0)
+  discountCents     Int         @default(0)
+  totalCents        Int
+  customerEmail     String?
+  customerName      String?
+  shippingAddress   Json?
+  trackingNumber    String?
+  trackingCarrier   String?
+  fulfillmentStatus String?
+  paidAt            DateTime?
+  fulfilledAt       DateTime?
+  cancelledAt       DateTime?
+  refundedAt        DateTime?
+  lastSyncError     String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  items             OrderItem[]
+
+  @@unique([storeId, wooOrderId])
+  @@index([storeId, shopifyOrderId])
+  @@index([storeId, shopifyCheckoutId])
+  @@index([storeId, status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id               String  @id @default(cuid())
+  orderId          String
+  order            Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  wooProductId     Int
+  wooVariationId   Int?
+  shopifyVariantId String?
+  sku              String?
+  name             String
+  quantity         Int
+  unitPriceCents   Int
+  totalCents       Int
+
+  @@index([orderId])
+  @@map("order_items")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// INVENTORY
+// ──────────────────────────────────────────────────────────────────────────
+
+enum InventorySource {
+  SHOPIFY
+  WOOCOMMERCE
+}
+
+model InventoryLog {
+  id           String          @id @default(cuid())
+  storeId      String
+  store        Store           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  sku          String
+  source       InventorySource
+  previousQty  Int?
+  newQty       Int
+  reason       String?         // "shopify_webhook" | "manual_sync" | "order_paid" ...
+  appliedAt    DateTime?       // null until successfully written back to the other side
+  errorMessage String?
+  createdAt    DateTime        @default(now())
+
+  @@index([storeId, sku])
+  @@map("inventory_logs")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// WEBHOOKS
+// ──────────────────────────────────────────────────────────────────────────
+
+enum WebhookProcessingStatus {
+  RECEIVED
+  QUEUED
+  PROCESSED
+  FAILED
+  IGNORED_DUPLICATE
+}
+
+model WebhookEvent {
+  id             String                  @id @default(cuid())
+  storeId        String
+  store          Store                   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  source         String                  @default("shopify")
+  topic          String                  // e.g. "orders/paid"
+  shopifyEventId String                  // X-Shopify-Webhook-Id, used for idempotency
+  payload        Json
+  status         WebhookProcessingStatus @default(RECEIVED)
+  attempts       Int                     @default(0)
+  lastError      String?
+  receivedAt     DateTime                @default(now())
+  processedAt    DateTime?
+
+  @@unique([storeId, shopifyEventId])
+  @@index([storeId, topic])
+  @@map("webhook_events")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// AUDIT LOG
+// ──────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String    @id @default(cuid())
+  merchantId String?
+  merchant   Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+  storeId    String?
+  store      Store?    @relation(fields: [storeId], references: [id], onDelete: SetNull)
+  userId     String?
+  user       User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String    // e.g. "store.connected", "mapping.manual_override", "billing.plan_changed"
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime  @default(now())
+
+  @@index([merchantId, createdAt])
+  @@index([storeId, createdAt])
+  @@map("audit_logs")
+}

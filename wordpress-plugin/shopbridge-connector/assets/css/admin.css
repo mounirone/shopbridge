@@ -1,0 +1,28 @@
+.shopbridge-settings .shopbridge-card {
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	padding: 20px 24px;
+	margin-top: 20px;
+	max-width: 720px;
+}
+
+.shopbridge-badge {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 12px;
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.02em;
+}
+
+.shopbridge-badge--connected {
+	background: #d1f7e0;
+	color: #0a6b3a;
+}
+
+.shopbridge-badge--disconnected {
+	background: #fbe1e1;
+	color: #8a1f1f;
+}

@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-line;
+  }
+
+  body {
+    font-feature-settings: 'tnum' 1; /* tabular numerals for money/SKU columns */
+  }
+
+  h1, h2, h3 {
+    @apply font-display font-medium tracking-tight;
+  }
+
+  /* Visible keyboard focus everywhere — never suppressed, only restyled. */
+  :focus-visible {
+    outline: 2px solid #3454D1;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+}
